@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <style id="gateStyle">
+      html, body { height: 100%; }
+      body { margin: 0; display: flex; align-items: center; justify-content: center; background: #f4f6f7; font-family: sans-serif; }
+      @media (prefers-color-scheme: dark) { body { background: #14181c; } }
+      #gateForm { display: none; gap: 8px; align-items: center; }
+      #gateForm.show { display: flex; }
+      #gateInput { font-size: 16px; padding: 10px 12px; border: 1px solid #9aa1a9; border-radius: 8px; background: transparent; color: inherit; width: 200px; }
+      #gateForm.err #gateInput { border-color: #d32f2f; animation: shake 0.3s; }
+      #gateBtn { font-size: 16px; padding: 10px 14px; border: 1px solid #9aa1a9; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+      @keyframes shake { 0%,100% { transform: translateX(0); } 25% { transform: translateX(-6px); } 75% { transform: translateX(6px); } }
+    </style>
+  </head>
+  <body class="prelock">
+    <form id="gateForm" autocomplete="off">
+      <input id="gateInput" type="password" autocomplete="current-password" />
+      <button id="gateBtn" type="submit">&#8594;</button>
+    </form>
+    <script>
+    "use strict";
+    var LS_LOCK_KEY = "diagramLockKey";
+    function b64ToBytes(b64) {
+      var bin = atob(String(b64).replace(/\s+/g, ""));
+      var u8 = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return u8;
+    }
+    function bytesToB64(u8) {
+      var s = "";
+      for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+      return btoa(s);
+    }
+    function deriveLockKey(password, cfg) {
+      return crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"])
+        .then(function (base) {
+          return crypto.subtle.deriveKey(
+            { name: "PBKDF2", salt: cfg.salt, iterations: cfg.iter, hash: "SHA-256" },
+            base, { name: "AES-GCM", length: 256 }, true, ["decrypt"]);
+        });
+    }
+    function importRawLockKey(rawBytes) {
+      return crypto.subtle.importKey("raw", rawBytes, { name: "AES-GCM", length: 256 }, true, ["decrypt"]);
+    }
+    function decryptB64Text(key, b64) {
+      var bytes = b64ToBytes(b64);
+      var iv = bytes.slice(0, 12);
+      var ct = bytes.slice(12);
+      return crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, ct)
+        .then(function (buf) { return new TextDecoder("utf-8").decode(buf); });
+    }
+    function verifyLockKey(key, cfg) {
+      return decryptB64Text(key, cfg.verifier).then(function (t) {
+        return t === "diagram-ok";
+      }, function () { return false; });
+    }
+    function parseLockConfig(j) {
+      if (!j || typeof j.salt !== "string" || typeof j.verifier !== "string") return null;
+      var iter = Number(j.iter);
+      if (!isFinite(iter) || iter <= 0) return null;
+      var salt;
+      try { salt = b64ToBytes(j.salt); } catch (e) { return null; }
+      if (!salt.length) return null;
+      return { salt: salt, iter: Math.floor(iter), verifier: j.verifier };
+    }
+    var lockCfg = null;
+    function go(key) {
+      fetch("app.enc", { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      }).then(function (text) {
+        return decryptB64Text(key, text);
+      }).then(function (plain) {
+        var p = JSON.parse(plain);
+        var gs = document.getElementById("gateStyle");
+        if (gs) gs.remove();
+        var st = document.createElement("style");
+        st.textContent = p.css;
+        document.head.appendChild(st);
+        document.body.innerHTML = p.body;
+        p.js.forEach(function (code) {
+          var s = document.createElement("script");
+          s.textContent = code;
+          document.body.appendChild(s);
+        });
+      }).catch(function () {
+        document.getElementById("gateForm").classList.add("show", "err");
+      });
+    }
+    function gate() {
+      var form = document.getElementById("gateForm");
+      var input = document.getElementById("gateInput");
+      var btn = document.getElementById("gateBtn");
+      fetch("data/lock.json", { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      }).then(function (j) {
+        lockCfg = parseLockConfig(j);
+        if (!lockCfg) { form.classList.add("show"); return; }
+        var saved = null;
+        try { saved = localStorage.getItem(LS_LOCK_KEY); } catch (e) {}
+        var attempt = saved ? importRawLockKey(b64ToBytes(saved)).then(function (key) {
+          return verifyLockKey(key, lockCfg).then(function (ok) { return ok ? key : null; });
+        }).catch(function () { return null; }) : Promise.resolve(null);
+        return attempt.then(function (key) {
+          if (key) { go(key); return; }
+          if (saved) { try { localStorage.removeItem(LS_LOCK_KEY); } catch (e) {} }
+          form.classList.add("show");
+          try { input.focus(); } catch (e) {}
+        });
+      }).catch(function () {
+        form.classList.add("show");
+      });
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        if (!lockCfg || btn.disabled) return;
+        btn.disabled = true;
+        form.classList.remove("err");
+        deriveLockKey(input.value, lockCfg).then(function (key) {
+          return verifyLockKey(key, lockCfg).then(function (ok) { return ok ? key : null; });
+        }).then(function (key) {
+          if (!key) {
+            btn.disabled = false;
+            form.classList.add("err");
+            input.value = "";
+            try { input.focus(); } catch (e) {}
+            return;
+          }
+          return crypto.subtle.exportKey("raw", key).then(function (raw) {
+            try { localStorage.setItem(LS_LOCK_KEY, bytesToB64(new Uint8Array(raw))); } catch (e) {}
+            form.classList.remove("show");
+            go(key);
+          });
+        }).catch(function () {
+          btn.disabled = false;
+          form.classList.add("err");
+        });
+      });
+    }
+    if (window.crypto && crypto.subtle) gate();
+    </script>
+  </body>
+</html>
