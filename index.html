@@ -96,7 +96,7 @@
       var form = document.getElementById("gateForm");
       var input = document.getElementById("gateInput");
       var btn = document.getElementById("gateBtn");
-      fetch("data/lock.json", { cache: "no-store" }).then(function (r) {
+      fetch("assets/data/lock.json", { cache: "no-store" }).then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
       }).then(function (j) {
